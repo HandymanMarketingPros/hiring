@@ -40,8 +40,8 @@
     openNotes: new Map(),
     allNotes: false,
     docs: new Map(),
-    filter: { stage: '', q: '', rejected: false },
-    board: { q: '', closed: false },
+    filter: { stage: '', q: '', rejected: false, video: false },
+    board: { q: '', closed: false, video: false },
     loadedAt: 0,
     onVisible: null,
     flash: '',
@@ -64,6 +64,28 @@
   const isInterviewed = (r) => ['interview', 'offer', 'hired'].includes(r.stage);
   const byScore = (a, b) => (has(b.our_score) ? +b.our_score : -1) - (has(a.our_score) ? +a.our_score : -1) || String(a.name).localeCompare(String(b.name));
   const candidateUrl = (id) => '#/c/' + encodeURIComponent(id);
+
+  // The button that opens a candidate's video in a new tab, or nothing when they have none.
+  function videoLink(r, label, big) {
+    if (!isLink(r.video_url)) return null;
+    const a = document.createElement('a');
+    a.className = big ? 'vid vid-big' : 'vid';
+    a.href = r.video_url;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.draggable = false;
+    a.title = 'Opens the video in a new tab';
+    a.setAttribute('aria-label', 'Watch the video from ' + (r.name || 'this candidate') + ' (opens in a new tab)');
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    icon.setAttribute('viewBox', '0 0 12 12');
+    icon.setAttribute('aria-hidden', 'true');
+    const tri = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    tri.setAttribute('d', 'M2.5 1.2v9.6L11 6z');
+    icon.append(tri);
+    a.append(icon, label || 'Video');
+    return a;
+  }
+  const hasVideo = (r) => isLink(r.video_url);
 
   // A candidate's name as a link to their page.
   function nameButton(r, cls) {
@@ -108,9 +130,12 @@
     return box;
   }
 
+  // A candidate's links as buttons, the video first.
   function links(r) {
     const box = node('div', 'hp-links');
-    [['Resume', r.resume_url], ['Video', r.video_url], ['LinkedIn', r.linkedin_url]].forEach(([label, url]) => {
+    const vid = videoLink(r, 'Watch video', true);
+    if (vid) box.append(vid);
+    [['Resume', r.resume_url], ['LinkedIn', r.linkedin_url]].forEach(([label, url]) => {
       if (!isLink(url)) return;
       const a = node('a', 'hp-link', label);
       a.href = url;
@@ -162,6 +187,8 @@
         const th = node('th', 'hp-mx-person hp-mx-first');
         th.colSpan = c.span;
         th.append(nameButton(c.r), badge(c.r));
+        const vid = videoLink(c.r, 'Video');
+        if (vid) th.append(vid);
         top.append(th);
       });
       thead.append(top);
@@ -568,9 +595,14 @@
     closedBox.type = 'checkbox';
     closedBox.checked = state.board.closed;
     closedLabel.append(closedBox, ' Show rejected and withdrawn cards');
+    const vidLabel = node('label', 'hp-check');
+    const vidBox = node('input');
+    vidBox.type = 'checkbox';
+    vidBox.checked = state.board.video;
+    vidLabel.append(vidBox, ' Only people with a video');
     const status = node('span', 'status');
     status.setAttribute('role', 'status');
-    controls.append(search, closedLabel, status);
+    controls.append(search, vidLabel, closedLabel, status);
 
     const board = node('div', 'kb');
     let dragging = null;
@@ -578,7 +610,11 @@
     const card = (r, redraw) => {
       const el = node('article', 'kb-card');
       el.draggable = true;
-      el.append(nameButton(r, 'kb-name'));
+      const topRow = node('div', 'kb-top');
+      topRow.append(nameButton(r, 'kb-name'));
+      const vid = videoLink(r, 'Video');
+      if (vid) topRow.append(vid);
+      el.append(topRow);
       const facts = [r.location, r.experience].filter(Boolean).join(' \u00b7 ');
       if (facts) el.append(node('p', 'kb-facts', facts));
       const when = dateOf(r.applied_at);
@@ -604,7 +640,8 @@
     const draw = () => {
       const all = rowsOf('candidates');
       const q = state.board.q.trim().toLowerCase();
-      const match = (r) => !q || ((r.name || '') + ' ' + (r.location || '')).toLowerCase().includes(q);
+      const match = (r) => (!state.board.video || hasVideo(r)) && (!q || ((r.name || '') + ' ' + (r.location || '')).toLowerCase().includes(q));
+      const filtered = !!q || state.board.video;
       const redraw = (moved, fresh) => {
         if (moved && !fresh) { status.className = 'status good'; status.textContent = 'Moved.'; }
         if (moved && !(fresh && document.querySelector('dialog[open]'))) draw();
@@ -618,7 +655,7 @@
         col.dataset.stage = stage;
         col.setAttribute('aria-label', label + ', ' + inStage.length + (inStage.length === 1 ? ' candidate' : ' candidates'));
         const top = node('header', 'kb-head');
-        top.append(node('h2', 'kb-title', label), node('span', 'kb-count', q && !folded ? shown.length + ' of ' + inStage.length : String(inStage.length)));
+        top.append(node('h2', 'kb-title', label), node('span', 'kb-count', filtered && !folded ? shown.length + ' of ' + inStage.length : String(inStage.length)));
         const list = node('div', 'kb-list');
         if (folded) list.append(node('p', 'kb-empty', 'Cards hidden. Drop one here to move it.'));
         else if (!shown.length) list.append(node('p', 'kb-empty', inStage.length ? 'No match.' : 'No one here.'));
@@ -643,6 +680,7 @@
     };
     search.oninput = () => { state.board.q = search.value; draw(); };
     closedBox.onchange = () => { state.board.closed = closedBox.checked; draw(); };
+    vidBox.onchange = () => { state.board.video = vidBox.checked; draw(); };
     draw();
 
     // Other people move cards too: when this tab is looked at again, read the board again.
@@ -677,7 +715,11 @@
         card.append(sl || node('p', 'hp-person-line hp-cmp-none', 'Not scored yet'));
         const open = node('a', 'hp-morebtn', 'Scores and notes');
         open.href = candidateUrl(r.application_id);
-        card.append(open);
+        const acts = node('div', 'card-actions');
+        acts.append(open);
+        const vid = videoLink(r, 'Watch video');
+        if (vid) acts.append(vid);
+        card.append(acts);
         grid.append(card);
       });
       fwd.append(grid);
@@ -702,13 +744,18 @@
     rej.type = 'checkbox';
     rej.checked = state.filter.rejected;
     rejLabel.append(rej, ' Include rejected and withdrawn');
-    controls.append(stageSel, search, rejLabel);
+    const vidLabel = node('label', 'hp-check');
+    const vidBox = node('input');
+    vidBox.type = 'checkbox';
+    vidBox.checked = state.filter.video;
+    vidLabel.append(vidBox, ' Only people with a video');
+    controls.append(stageSel, search, vidLabel, rejLabel);
     const count = node('p', 'hp-muted');
     const wrap = node('div', 'hp-scroll');
     const table = node('table', 'hp-table');
     const thead = node('thead');
     const hr = node('tr');
-    ['Candidate', 'Location', 'Stage', 'Experience', 'Heard via', 'Applied', 'Our score', 'AI score'].forEach((h) => hr.append(node('th', null, h)));
+    ['Candidate', 'Video', 'Location', 'Stage', 'Experience', 'Heard via', 'Applied', 'Our score', 'AI score'].forEach((h) => hr.append(node('th', null, h)));
     thead.append(hr);
     const tbody = node('tbody');
     table.append(thead, tbody);
@@ -720,6 +767,7 @@
       const q = f.q.trim().toLowerCase();
       const rows = all.filter((r) =>
         (f.stage ? r.stage === f.stage : (f.rejected || !['rejected', 'withdrawn'].includes(r.stage))) &&
+        (!f.video || hasVideo(r)) &&
         (!q || ((r.name || '') + ' ' + (r.location || '')).toLowerCase().includes(q)));
       count.textContent = rows.length === all.length ? 'Showing all ' + all.length + '.' : 'Showing ' + rows.length + ' of ' + all.length + '.';
       tbody.replaceChildren(...rows.map((r) => {
@@ -728,9 +776,12 @@
         nameCell.append(nameButton(r));
         const stageCell = node('td');
         stageCell.append(badge(r));
+        const vidCell = node('td');
+        vidCell.append(videoLink(r, 'Watch') || node('span', 'hp-cmp-none', '\u2014'));
         const when = r.applied_at ? new Date(r.applied_at) : null;
         tr.append(
           nameCell,
+          vidCell,
           node('td', null, r.location || '—'),
           stageCell,
           node('td', 'hp-nowrap', r.experience || '—'),
@@ -744,7 +795,7 @@
       if (!rows.length) {
         const tr = node('tr');
         const td = node('td', 'hp-muted', 'No candidates match.');
-        td.colSpan = 8;
+        td.colSpan = 9;
         tr.append(td);
         tbody.append(tr);
       }
@@ -752,6 +803,7 @@
     stageSel.onchange = () => { state.filter.stage = stageSel.value; draw(); };
     search.oninput = () => { state.filter.q = search.value; draw(); };
     rej.onchange = () => { state.filter.rejected = rej.checked; draw(); };
+    vidBox.onchange = () => { state.filter.video = vidBox.checked; draw(); };
     draw();
 
     frame('list', head, fwd, everyone);
@@ -794,6 +846,8 @@
       waiting.forEach((r) => {
         const item = node('div', 'hp-waiting-item');
         item.append(nameButton(r), badge(r));
+        const vid = videoLink(r, 'Video');
+        if (vid) item.append(vid);
         list.append(item);
       });
       wait.append(list);

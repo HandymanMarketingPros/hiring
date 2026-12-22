@@ -123,6 +123,20 @@ h1, h2, h3, .hp-h2, .hp-h3, .site-brand, .btn, .hp-morebtn, .site-nav a { font-f
   .kb-col.kb-thin { flex: 0 0 40vw; min-width: 40vw; }
   .kb-list { max-height: none; }
 }
+.vid { display: inline-flex; align-items: center; gap: 6px; background: var(--blue); color: #fff; font-family: var(--font-head); font-weight: 600; font-size: 13px; line-height: 1.3; padding: 3px 11px 3px 9px; border-radius: 999px; text-decoration: none; white-space: nowrap; vertical-align: middle; }
+.vid:hover { background: var(--deep-blue); }
+.vid svg { width: 10px; height: 10px; fill: currentColor; flex: none; }
+.vid-big { font-size: 15px; padding: 9px 20px 9px 16px; }
+.vid-big svg { width: 12px; height: 12px; }
+.hp-links { align-items: center; gap: 10px; }
+.hp-links .hp-link { font-family: var(--font-head); font-weight: 600; font-size: 14px; color: var(--navy); background: #fff; border: 1px solid var(--color-border-line); border-radius: 999px; padding: 8px 16px; text-decoration: none; }
+.hp-links .hp-link:hover { border-color: var(--navy); }
+.stage-row + .hp-person-line { margin-top: 14px; }
+.hp-person-line + .hp-muted { margin-top: 10px; }
+.card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: var(--hp-gap-sm); }
+.card-actions .hp-morebtn { margin-top: 0; }
+.kb-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 6px 8px; }
+.hp-mx-person .vid, .hp-waiting-item .vid { margin-left: 8px; }
 @media print { .site-top, .scoreform, .back { display: none; } body { background: #fff; } }
 
 /* Components shared with the first dashboard */
