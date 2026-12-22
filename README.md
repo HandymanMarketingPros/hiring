@@ -26,7 +26,7 @@ This repository is public, and that is fine: it holds only the page's code. No c
 
 ## Changing it
 
-Edit the files and push to `main`; GitHub Pages republishes in about a minute. Colors and fonts at the top of `styles.css` follow the HMP brand guide.
+Edit the files and push to `main`; GitHub Pages republishes in about a minute. The look follows the HMP client portal and brand guide (navy bar and hero, white cards, blue buttons, Poppins and Roboto). When `styles.css` or `app.js` changes, raise the `?v=` number on their links in `index.html` so browsers fetch the new files.
 
 ## One-time setup
 

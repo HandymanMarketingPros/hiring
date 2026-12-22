@@ -2,9 +2,11 @@
  * HMP Hiring site.
  *
  * A static page: it signs the team in with Google through the HMP Brain (Supabase),
- * then reads and saves through three database functions. Access is decided in the
+ * then reads and saves through a few database functions. Access is decided in the
  * database, not here: only a Google sign-in at @handymanmarketingpros.com gets data.
  * Scores and averages are worked out in the database too; this page only shows them.
+ *
+ * The look follows the HMP client portal: navy bar and hero, white cards, blue buttons.
  */
 (() => {
   'use strict';
@@ -17,17 +19,21 @@
     ['interview_transcript', 'Interview transcript'],
     ['resume_text', 'Resume'],
     ['agency_intro_email', 'Agency introduction'],
-    ['video_intro_transcript', 'Video introduction'],
+    ['video_intro_transcript', 'Video introduction (transcript)'],
   ];
   const SCORE_CHOICES = ['5', '4.5', '4', '3.5', '3', '2.5', '2', '1.5', '1'];
-  // The hiring stages, in board order. The last two are the closed ones.
+  // The hiring stages, in board order, with the group that decides each one's color.
   const STAGES = [
-    ['applied', 'Applied'], ['screening', 'Screening'], ['loom_requested', 'Video requested'], ['loom_received', 'Video received'],
-    ['interview', 'Interview'], ['offer', 'Offer'], ['hired', 'Hired'], ['rejected', 'Rejected'], ['withdrawn', 'Withdrawn'],
+    ['applied', 'Applied', 'ours'], ['screening', 'Screening', 'ours'], ['loom_requested', 'Video requested', 'theirs'],
+    ['loom_received', 'Video received', 'ours'], ['interview', 'Interview', 'talk'], ['offer', 'Offer', 'win'],
+    ['hired', 'Hired', 'win'], ['rejected', 'Rejected', 'closed'], ['withdrawn', 'Withdrawn', 'closed'],
   ];
   const CLOSED = ['rejected', 'withdrawn'];
-  const stageLabel = (stage) => (STAGES.find((x) => x[0] === stage) || [stage, stage])[1];
+  const stageOf = (stage) => STAGES.find((x) => x[0] === stage) || [stage, stage, 'ours'];
+  const stageLabel = (stage) => stageOf(stage)[1];
   const STALE_MS = 2 * 60 * 1000;
+  // Names that keep their capitals when a note's heading is shown in sentence case.
+  const PROPER = ['AI', 'HMP', 'GoStaffy', 'Brad', 'Ferris', 'Gia', 'Jason', 'Coby', 'Lauren', 'Claude', 'Francisco', 'U.S.', 'CV', 'SEO', 'L10', 'Fathom', 'Zoom', 'Loom', 'Indeed', 'LinkedIn'];
 
   const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
     auth: { flowType: 'pkce', persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
@@ -36,11 +42,12 @@
   const state = {
     data: null,
     session: null,
+    proper: new Map(),
     openAreas: new Set(),
     openNotes: new Map(),
     allNotes: false,
     docs: new Map(),
-    filter: { stage: '', q: '', rejected: false, video: false },
+    filter: { stage: 'active', q: '', video: false },
     board: { q: '', closed: false, video: false },
     loadedAt: 0,
     onVisible: null,
@@ -49,30 +56,61 @@
 
   // ---------- small helpers
   const has = (v) => v != null && v !== '';
-  const fmtScore = (v) => (v == null || v === '' || isNaN(+v)) ? '—' : (+v).toFixed(1);
-  const enc = (v) => encodeURIComponent(String(v));
+  const fmtScore = (v) => (v == null || v === '' || isNaN(+v)) ? '\u2014' : (+v).toFixed(1);
   const isLink = (u) => typeof u === 'string' && /^https?:\/\//i.test(u);
   const dayFormat = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' });
-  const fmtApplied = (d) => dayFormat.format(d);
-  const dateOf = (v) => { const t = v ? new Date(v) : null; return t && !isNaN(t) ? fmtApplied(t) : ''; };
+  const dateOf = (v) => { const t = v ? new Date(v) : null; return t && !isNaN(t) ? dayFormat.format(t) : ''; };
   const rowsOf = (id) => (state.data && state.data[id]) || [];
   const sameId = (id) => (x) => String(x.application_id) === String(id);
-  const mark = (n) => n;
-  const hpState = state;
-  const d3 = { mean: (a) => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : undefined) };
+  const mean = (a) => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : undefined);
   const isScored = (r) => +r.scorecards > 0 || has(r.ai_score);
   const isInterviewed = (r) => ['interview', 'offer', 'hired'].includes(r.stage);
+  const hasVideo = (r) => isLink(r.video_url);
   const byScore = (a, b) => (has(b.our_score) ? +b.our_score : -1) - (has(a.our_score) ? +a.our_score : -1) || String(a.name).localeCompare(String(b.name));
   const candidateUrl = (id) => '#/c/' + encodeURIComponent(id);
+  const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);
+  const matches = (r, q) => !q || ((r.name || '') + ' ' + (r.location || '')).toLowerCase().includes(q);
+
+  function node(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+
+  function link(cls, text, href, newTab) {
+    const a = node('a', cls, text);
+    a.href = href;
+    if (newTab) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+    return a;
+  }
+
+  function checkbox(text, checked, onChange) {
+    const label = node('label', 'check');
+    const box = node('input');
+    box.type = 'checkbox';
+    box.checked = checked;
+    box.onchange = () => onChange(box.checked);
+    label.append(box, node('span', null, text));
+    return label;
+  }
+
+  // A candidate's name as a link to their page.
+  function nameLink(r, cls) {
+    return link(cls ? 'name ' + cls : 'name', r.name || '\u2014', candidateUrl(r.application_id));
+  }
+
+  // The colored label for a stage.
+  function badge(r) {
+    const b = node('span', 'stage', r.stage_label || stageLabel(r.stage) || '\u2014');
+    b.dataset.kind = stageOf(r.stage)[2];
+    return b;
+  }
 
   // The button that opens a candidate's video in a new tab, or nothing when they have none.
-  function videoLink(r, label, big) {
-    if (!isLink(r.video_url)) return null;
-    const a = document.createElement('a');
-    a.className = big ? 'vid vid-big' : 'vid';
-    a.href = r.video_url;
-    a.target = '_blank';
-    a.rel = 'noopener noreferrer';
+  function videoLink(r, label, cls) {
+    if (!hasVideo(r)) return null;
+    const a = link('btn vid ' + (cls || 'small'), null, r.video_url, true);
     a.draggable = false;
     a.title = 'Opens the video in a new tab';
     a.setAttribute('aria-label', 'Watch the video from ' + (r.name || 'this candidate') + ' (opens in a new tab)');
@@ -85,34 +123,49 @@
     a.append(icon, label || 'Video');
     return a;
   }
-  const hasVideo = (r) => isLink(r.video_url);
 
-  // A candidate's name as a link to their page.
-  function nameButton(r, cls) {
-    const a = node('a', cls ? 'hp-namebtn ' + cls : 'hp-namebtn', r.name || '—');
-    a.href = candidateUrl(r.application_id);
-    return a;
+  // The short facts under a candidate's name, one per line.
+  function factLines(r, withApplied) {
+    const box = node('div', 'lines');
+    if (r.location) box.append(node('span', null, r.location));
+    if (r.experience) box.append(node('span', null, 'Experience: ' + r.experience));
+    const when = withApplied ? dateOf(r.applied_at) : '';
+    const via = [r.channel ? 'Through ' + r.channel : '', when ? 'applied ' + when : ''].filter(Boolean).join(', ');
+    if (via) box.append(node('span', null, via.charAt(0).toUpperCase() + via.slice(1)));
+    return box;
   }
 
-  function node(tag, cls, text) {
-    const n = document.createElement(tag);
-    if (cls) n.className = cls;
-    if (text != null) n.textContent = text;
-    return n;
+  // The two headline scores as boxes. Returns nothing when there are no scores at all.
+  function scoreBoxes(r) {
+    if (!has(r.our_score) && !has(r.ai_score)) return null;
+    const list = node('ul', 'kpis');
+    [['Our score', r.our_score], ['AI score', r.ai_score]].forEach(([label, v]) => {
+      const li = node('li');
+      li.append(node('b', null, fmtScore(v)), node('span', null, label));
+      list.append(li);
+    });
+    return list;
+  }
+
+  // A note's heading is stored in capitals. Show it in sentence case, keeping names as they are written.
+  function sentenceCase(text) {
+    const lowered = String(text).toLowerCase().replace(/[a-z\u00c0-\u00ff][a-z\u00c0-\u00ff0-9.]*/g, (w) =>
+      state.proper.get(w) || (w.endsWith('.') && state.proper.has(w.slice(0, -1)) ? state.proper.get(w.slice(0, -1)) + '.' : w));
+    return lowered.replace(/^([^a-z\u00c0-\u00ff]*)([a-z\u00e0-\u00ff])/i, (m, a, b) => a + b.toUpperCase());
   }
 
   // Turns plain notes into headings, lists and paragraphs: a line in capitals is a heading,
   // a line that starts with "- " or "1. " is a list item.
   function rich(text) {
-    const box = node('div', 'hp-rich');
+    const box = node('div', 'rich');
     let list = null;
     String(text == null ? '' : text).split(/\r?\n/).forEach((raw) => {
       const line = raw.trim();
       if (!line) { list = null; return; }
-      const item = line.match(/^(?:[-•]|(\d+)[.)])\s+(.*)$/);
+      const item = line.match(/^(?:[-\u2022]|(\d+)[.)])\s+(.*)$/);
       if (item) {
         const tag = item[1] ? 'ol' : 'ul';
-        if (!list || list.tagName.toLowerCase() !== tag) { list = node(tag, 'hp-rich-list'); box.append(list); }
+        if (!list || list.tagName.toLowerCase() !== tag) { list = node(tag); box.append(list); }
         list.append(node('li', null, item[2]));
         return;
       }
@@ -120,36 +173,14 @@
       const aside = line.match(/^(.*?)(\s*\(.*\))$/);
       const lead = aside ? aside[1] : line;
       if (/[A-Z]/.test(lead) && lead === lead.toUpperCase() && lead.length <= 60) {
-        const head = node('div', 'hp-rich-head', lead);
-        if (aside) head.append(node('span', 'hp-rich-aside', aside[2]));
+        const head = node('h4', null, sentenceCase(lead));
+        if (aside) head.append(node('span', null, aside[2]));
         box.append(head);
         return;
       }
-      box.append(node('p', 'hp-rich-p', line));
+      box.append(node('p', null, line));
     });
     return box;
-  }
-
-  // A candidate's links as buttons, the video first.
-  function links(r) {
-    const box = node('div', 'hp-links');
-    const vid = videoLink(r, 'Watch video', true);
-    if (vid) box.append(vid);
-    [['Resume', r.resume_url], ['LinkedIn', r.linkedin_url]].forEach(([label, url]) => {
-      if (!isLink(url)) return;
-      const a = node('a', 'hp-link', label);
-      a.href = url;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      box.append(a);
-    });
-    return box;
-  }
-
-  function badge(r) {
-    const b = node('span', 'hp-badge', r.stage_label || r.stage || '—');
-    b.dataset.stage = r.stage || '';
-    return b;
   }
 
   // One table of scores: a row per area and, for each candidate, a column per interviewer plus one for the AI.
@@ -163,7 +194,7 @@
       const mine = sc.filter(sameId(id));
       const team = Array.from(new Set(mine.map((x) => x.interviewer))).sort((a, b) => String(a).localeCompare(String(b)));
       const aiRows = ai.filter(sameId(id));
-      return {r, id, mine, team, aiRows, span: team.length + (aiRows.length ? 1 : 0)};
+      return { r, id, mine, team, aiRows, span: team.length + (aiRows.length ? 1 : 0) };
     }).filter((c) => c.span > 0);
     if (!cols.length) return null;
     const total = cols.reduce((n, c) => n + c.span, 0);
@@ -173,47 +204,47 @@
       if (!areaOrder.has(x.area) || o < areaOrder.get(x.area)) areaOrder.set(x.area, o);
     }));
     const areas = Array.from(areaOrder).sort((a, b) => a[1] - b[1]).map((a) => a[0]);
-    const aiClass = (c) => 'hp-mx-ai' + (c.team.length ? '' : ' hp-mx-first');
-    const value = (x, source, where) => (has(x.score)
-      ? mark(node('span', 'hp-mx-num', String(+x.score)), source, 'score', where)
-      : mark(node('span', 'hp-mx-text', x.score_text || '—'), source, 'score_text', where));
+    const aiClass = (c) => 'mx-ai' + (c.team.length ? '' : ' mx-first');
+    const value = (x) => (has(x.score) ? node('span', 'mx-num', String(+x.score)) : node('span', 'mx-text', x.score_text || '\u2014'));
 
-    const table = node('table', 'hp-mx');
+    const table = node('table', cols.length === 1 ? 'mx mx-one' : 'mx');
     const thead = node('thead');
     if (opts.names) {
       const top = node('tr');
-      top.append(node('th', 'hp-mx-label', ''));
+      top.append(node('th', 'mx-label', ''));
       cols.forEach((c) => {
-        const th = node('th', 'hp-mx-person hp-mx-first');
+        const th = node('th', 'mx-person mx-first');
         th.colSpan = c.span;
-        th.append(nameButton(c.r), badge(c.r));
+        const who = node('div', 'mx-who');
+        who.append(nameLink(c.r), badge(c.r));
         const vid = videoLink(c.r, 'Video');
-        if (vid) th.append(vid);
+        if (vid) who.append(vid);
+        th.append(who);
         top.append(th);
       });
       thead.append(top);
     }
     const sub = node('tr');
-    sub.append(node('th', 'hp-mx-label', 'Area'));
+    sub.append(node('th', 'mx-label', 'Area'));
     cols.forEach((c) => {
-      c.team.forEach((who, i) => sub.append(node('th', i === 0 ? 'hp-mx-first' : null, who)));
+      c.team.forEach((who, i) => sub.append(node('th', i === 0 ? 'mx-first' : null, who)));
       if (c.aiRows.length) sub.append(node('th', aiClass(c), 'AI'));
     });
     thead.append(sub);
 
     const tbody = node('tbody');
-    const overall = node('tr');
-    overall.append(node('td', 'hp-mx-label', 'Overall'));
+    const overall = node('tr', 'mx-overall');
+    overall.append(node('td', 'mx-label', 'Overall'));
     cols.forEach((c) => {
       if (c.team.length) {
-        const td = node('td', 'hp-mx-first');
+        const td = node('td', 'mx-first');
         td.colSpan = c.team.length;
-        td.append(mark(node('span', 'hp-mx-big', fmtScore(c.r.our_score)), 'candidates', 'our_score', 'application_id=' + enc(c.id)), node('span', 'hp-mx-cap', 'Our score'));
+        td.append(node('span', 'mx-big', fmtScore(c.r.our_score)), node('span', 'mx-cap', 'Our score'));
         overall.append(td);
       }
       if (c.aiRows.length) {
         const td = node('td', aiClass(c));
-        td.append(mark(node('span', 'hp-mx-big', fmtScore(c.r.ai_score)), 'candidates', 'ai_score', 'application_id=' + enc(c.id)), node('span', 'hp-mx-cap', 'AI score'));
+        td.append(node('span', 'mx-big', fmtScore(c.r.ai_score)), node('span', 'mx-cap', 'AI score'));
         overall.append(td);
       }
     });
@@ -221,12 +252,12 @@
 
     if (cols.some((c) => c.team.length > 1)) {
       const avg = node('tr');
-      avg.append(node('td', 'hp-mx-label', "Each person's average"));
+      avg.append(node('td', 'mx-label', 'Each person\u2019s average'));
       cols.forEach((c) => {
         c.team.forEach((who, i) => {
           const t = tot.find((x) => String(x.application_id) === c.id && x.interviewer === who);
-          const td = node('td', i === 0 ? 'hp-mx-first' : null);
-          td.append(t ? mark(node('span', 'hp-mx-num', fmtScore(t.avg_score)), 'score_totals', 'avg_score', 'application_id=' + enc(c.id) + '&interviewer=' + enc(who)) : node('span', 'hp-mx-text', '—'));
+          const td = node('td', i === 0 ? 'mx-first' : null);
+          td.append(t ? node('span', 'mx-num', fmtScore(t.avg_score)) : node('span', 'mx-text', '\u2014'));
           avg.append(td);
         });
         if (c.aiRows.length) avg.append(node('td', aiClass(c), ''));
@@ -235,16 +266,16 @@
     }
 
     areas.forEach((area) => {
-      const open = !!opts.allNotes || hpState.openAreas.has(area);
+      const open = !!opts.allNotes || state.openAreas.has(area);
       const tr = node('tr');
-      const label = node('td', 'hp-mx-label');
+      const label = node('td', 'mx-label');
       if (opts.toggle && !opts.allNotes) {
-        const b = node('button', 'hp-mx-areabtn');
+        const b = node('button', 'mx-area');
         b.type = 'button';
         b.setAttribute('aria-expanded', open ? 'true' : 'false');
-        b.append(node('span', 'hp-mx-chev', open ? '▾' : '▸'), node('span', null, area));
+        b.append(node('span', 'mx-chev'), node('span', null, area));
         b.onclick = () => {
-          if (hpState.openAreas.has(area)) hpState.openAreas.delete(area); else hpState.openAreas.add(area);
+          if (state.openAreas.has(area)) state.openAreas.delete(area); else state.openAreas.add(area);
           opts.toggle();
         };
         label.append(b);
@@ -258,57 +289,58 @@
         const teamNums = [];
         c.team.forEach((who, i) => {
           const x = c.mine.find((y) => y.interviewer === who && y.area === area);
-          const td = node('td', i === 0 ? 'hp-mx-first' : null);
-          const where = 'application_id=' + enc(c.id) + '&interviewer=' + enc(who) + '&area=' + enc(area);
+          const td = node('td', i === 0 ? 'mx-first' : null);
           if (x) {
-            td.append(value(x, 'scorecards', where));
+            td.append(value(x));
             if (has(x.score)) teamNums.push(+x.score);
-            if (x.note) notes.push({who: who, note: x.note, source: 'scorecards', where: where});
+            if (x.note) notes.push({ who, note: x.note });
           } else {
-            td.append(node('span', 'hp-mx-text', '—'));
+            td.append(node('span', 'mx-text', '\u2014'));
           }
           tr.append(td);
         });
         if (c.aiRows.length) {
           const x = c.aiRows.find((y) => y.area === area);
           const td = node('td', aiClass(c));
-          const where = 'application_id=' + enc(c.id) + '&area=' + enc(area);
           if (x) {
-            const v = value(x, 'ai_scores', where);
-            if (has(x.score) && teamNums.length && Math.abs(+x.score - d3.mean(teamNums)) >= 2) v.classList.add('hp-mx-gap');
+            const v = value(x);
+            if (has(x.score) && teamNums.length && Math.abs(+x.score - mean(teamNums)) >= 2) {
+              v.classList.add('mx-gap');
+              v.title = 'The AI is 2 or more points away from the team here';
+            }
             td.append(v);
-            if (x.note) notes.push({who: 'AI', note: x.note, source: 'ai_scores', where: where});
+            if (x.note) notes.push({ who: 'AI', note: x.note });
           } else {
-            td.append(node('span', 'hp-mx-text', '—'));
+            td.append(node('span', 'mx-text', '\u2014'));
           }
           tr.append(td);
         }
-        groups.push({c: c, notes: notes});
+        groups.push({ c, notes });
       });
       tbody.append(tr);
       if (open) {
-        const ntr = node('tr', 'hp-mx-notes');
+        const ntr = node('tr', 'mx-notes');
         const group = (g) => {
-          const box = node('div', 'hp-mx-notegroup');
-          if (!g.notes.length) box.append(node('p', 'hp-mx-note hp-mx-text', 'No notes for this area.'));
+          const box = node('div', 'mx-notegroup');
+          if (!g.notes.length) box.append(node('p', 'mx-text', 'No notes for this area.'));
           g.notes.forEach((n) => {
-            const line = node('p', 'hp-mx-note');
-            line.append(node('b', null, n.who + ': '), mark(node('span', null, n.note), n.source, 'note', n.where));
+            const line = node('p');
+            line.append(node('b', null, n.who + ': '), n.note);
             box.append(line);
           });
           return box;
         };
         if (cols.length === 1) {
           // One candidate: the notes run the full width of the table.
-          const td = node('td', 'hp-mx-wide');
+          const td = node('td', 'mx-wide');
           td.colSpan = total + 1;
           td.append(group(groups[0]));
           ntr.append(td);
         } else {
           // Several candidates: each one's notes sit under their own columns.
-          ntr.append(node('td', 'hp-mx-label', ''));
+          ntr.append(node('td', 'mx-label', ''));
           groups.forEach((g) => {
-            const td = node('td', 'hp-mx-first');
+            const td = node('td', 'mx-first');
             td.colSpan = g.c.span;
             td.append(group(g));
             ntr.append(td);
@@ -321,105 +353,145 @@
     return table;
   }
 
+  function matrixLegend() {
+    const p = node('p', 'small-text legend');
+    p.append(node('span', 'mx-num mx-gap', '2'), ' A highlighted AI score is 2 or more points away from the team\u2019s.');
+    return p;
+  }
+
   // Each interviewer's full interview notes for one candidate, then the AI's assessment, as cards.
   function interviewCards(id) {
+    const head = (title, sub) => {
+      const h = node('div', 'ncard-head');
+      h.append(node('h3', null, title));
+      if (sub) h.append(node('span', null, sub));
+      return h;
+    };
     const cards = rowsOf('team_notes').filter(sameId(id)).filter((x) => x.kind_label === 'Interview notes')
       .sort((a, b) => String(a.author).localeCompare(String(b.author)))
       .map((x) => {
-        const card = node('div', 'hp-ncard');
-        const head = node('div', 'hp-ncard-head', x.author || 'Team');
-        head.append(node('span', null, ' · ' + ['Interview notes', dateOf(x.noted_at)].filter(Boolean).join(' · ')));
-        const where = 'event_id=' + x.event_id;
-        card.append(head, x.details ? mark(rich(x.details), 'team_notes', 'details', where) : mark(node('p', 'hp-ncard-lead', x.summary || '—'), 'team_notes', 'summary', where));
+        const card = node('article', 'ncard');
+        card.append(head(x.author || 'Team', ['Interview notes', dateOf(x.noted_at)].filter(Boolean).join(', ')));
+        card.append(x.details ? rich(x.details) : node('p', 'ncard-lead', x.summary || '\u2014'));
         return card;
       });
     const a = rowsOf('ai_summary').find(sameId(id));
     if (a) {
-      const card = node('div', 'hp-ncard hp-ncard-ai');
-      const head = node('div', 'hp-ncard-head', 'AI assessment');
-      const when = dateOf(a.assessed_at);
-      if (when) head.append(node('span', null, ' · ' + when));
-      const where = 'application_id=' + enc(id);
-      card.append(head);
-      if (a.summary) card.append(mark(node('p', 'hp-ncard-lead', a.summary), 'ai_summary', 'summary', where));
-      if (a.details) card.append(mark(rich(a.details), 'ai_summary', 'details', where));
+      const card = node('article', 'ncard ai');
+      card.append(head('AI assessment', ['A second opinion, kept apart from the team\u2019s scores', dateOf(a.assessed_at)].filter(Boolean).join(', ')));
+      if (a.summary) card.append(node('p', 'ncard-lead', a.summary));
+      if (a.details) card.append(rich(a.details));
       cards.push(card);
     }
     return cards;
   }
 
   // Recaps and other notes for one candidate: a line each, with the full text one click away.
-  function otherNotes(id, withInterviews) {
+  function otherNotes(id) {
     return rowsOf('team_notes').filter(sameId(id))
-      .filter((x) => x.kind_label !== 'Interview notes' && (withInterviews || x.kind_label !== 'Interview'))
+      .filter((x) => x.kind_label !== 'Interview notes')
       .sort((a, b) => String(b.noted_at).localeCompare(String(a.noted_at)))
       .map((x) => {
-        const box = node('div', 'hp-note');
-        const where = 'event_id=' + x.event_id;
-        box.append(node('div', 'hp-note-head', [x.kind_label, x.author, dateOf(x.noted_at)].filter(Boolean).join(' · ')));
-        box.append(mark(node('p', 'hp-note-summary', x.summary || '—'), 'team_notes', 'summary', where));
+        const li = node('li');
+        const top = node('div', 'onote-top');
+        top.append(node('span', 'label', x.kind_label || 'Note'), node('span', 'small-text', [x.author, dateOf(x.noted_at)].filter(Boolean).join(', ')));
+        li.append(top, node('p', null, x.summary || '\u2014'));
         if (x.details) {
-          const det = node('details');
-          det.append(node('summary', null, 'Read the full note'), mark(rich(x.details), 'team_notes', 'details', where));
-          box.append(det);
+          const det = node('details', 'more');
+          det.append(node('summary', null, 'Read the full note'), rich(x.details));
+          li.append(det);
         }
-        return box;
+        return li;
       });
   }
 
-
-  function section(title, lede) {
-    const s = node('section', 'hp-card');
-    if (title) s.append(node('h2', 'hp-h2', title));
-    if (lede) s.append(node('p', 'hp-muted', lede));
+  function card(title, lede, id) {
+    const s = node('section', 'card');
+    if (id) s.id = id;
+    if (title) {
+      const head = node('div', 'card-head');
+      head.append(node('h2', null, title));
+      if (lede) head.append(node('p', 'muted', lede));
+      s.append(head);
+    }
     return s;
   }
 
-  function scoreLine(r) {
-    if (!has(r.our_score) && !has(r.ai_score)) return null;
-    const line = node('p', 'hp-person-line');
-    if (has(r.our_score)) line.append('Our score ', node('b', 'hp-score', fmtScore(r.our_score)));
-    if (has(r.our_score) && has(r.ai_score)) line.append(' · ');
-    if (has(r.ai_score)) line.append('AI score ', node('b', 'hp-score', fmtScore(r.ai_score)));
-    return line;
+  // ---------- page frame
+  function topBar(current, wide) {
+    const bar = node('header', 'bar' + (wide ? ' wide' : ''));
+    const inner = node('div', 'bar-in');
+    inner.append(link('brand', 'HMP Hiring', '#/'));
+    if (current !== null) {
+      const who = node('div', 'who');
+      const email = state.session && state.session.user ? state.session.user.email : '';
+      if (email) who.append(node('span', null, email));
+      const out = node('button', 'who-out', 'Sign out');
+      out.type = 'button';
+      out.onclick = signOut;
+      who.append(out);
+      inner.append(who);
+    }
+    bar.append(inner);
+    if (current !== null) {
+      const nav = node('nav', 'nav');
+      nav.setAttribute('aria-label', 'Pages');
+      [['#/', 'Candidates', 'list'], ['#/board', 'Board', 'board'], ['#/compare', 'Compare', 'compare']].forEach(([href, label, key]) => {
+        const a = link(null, label, href);
+        if (key === current) a.setAttribute('aria-current', 'page');
+        nav.append(a);
+      });
+      bar.append(nav);
+    }
+    return bar;
   }
 
-  // ---------- page frame
-  function frame(current, ...content) {
-    const top = node('header', 'site-top');
-    const inner = node('div', current === 'board' ? 'site-top-in site-wide' : 'site-top-in');
-    const brand = node('a', 'site-brand', 'HMP ');
-    brand.href = '#/';
-    brand.append(node('span', null, 'Hiring'));
-    const nav = node('nav', 'site-nav');
-    nav.setAttribute('aria-label', 'Pages');
-    [['#/', 'Candidates', 'list'], ['#/board', 'Board', 'board'], ['#/compare', 'Compare', 'compare']].forEach(([href, label, key]) => {
-      const a = node('a', null, label);
-      a.href = href;
-      if (key === current) a.setAttribute('aria-current', 'page');
-      nav.append(a);
-    });
-    const user = node('div', 'site-user');
-    const email = state.session && state.session.user ? state.session.user.email : '';
-    if (email) user.append(node('span', null, email));
-    const out = node('button', null, 'Sign out');
-    out.type = 'button';
-    out.onclick = signOut;
-    user.append(out);
-    inner.append(brand, nav, user);
-    top.append(inner);
-    const main = node('main', current === 'board' ? 'site-main site-wide' : 'site-main');
+  // hero: { title, lede, back: [label, href], badge, lift, slim, wide }
+  function frame(current, hero, ...content) {
+    const main = node('main', 'wrap' + (hero.lift ? ' lift' : '') + (hero.wide ? ' wide' : ''));
+    main.id = 'main';
+    main.tabIndex = -1;
     main.append(...content.filter(Boolean));
-    app.replaceChildren(top, main);
+
+    const skip = node('a', 'skip', 'Skip to the main content');
+    skip.href = location.hash || '#/';
+    skip.onclick = (ev) => { ev.preventDefault(); main.focus(); };
+
+    const top = node('div', 'hero' + (hero.lift ? '' : ' flat') + (hero.slim ? ' slim' : '') + (hero.wide ? ' wide' : ''));
+    const inner = node('div', 'wrap');
+    if (hero.back) inner.append(link('back', hero.back[0], hero.back[1]));
+    const h1 = node('h1', null, hero.title);
+    if (hero.badge) {
+      const row = node('div', 'hero-title');
+      row.append(h1, hero.badge);
+      inner.append(row);
+    } else {
+      inner.append(h1);
+    }
+    if (hero.lede) inner.append(node('p', 'lede', hero.lede));
+    top.append(inner);
+
+    document.title = hero.title + ' | HMP Hiring';
+    app.replaceChildren(skip, topBar(current, hero.wide), top, main);
     window.scrollTo(0, 0);
   }
 
-  function centered(...content) {
-    const wrap = node('div', 'center');
-    const box = node('div', 'signin');
-    box.append(...content.filter(Boolean));
-    wrap.append(box);
-    app.replaceChildren(wrap);
+  // A plain screen for signing in, loading and problems.
+  function stateScreen(title, text, ...extra) {
+    const top = node('div', 'hero');
+    const inner = node('div', 'wrap');
+    inner.append(node('h1', null, title));
+    if (text) inner.append(node('p', 'lede', text));
+    top.append(inner);
+    const main = node('main', 'wrap lift');
+    const kids = extra.filter(Boolean);
+    if (kids.length) {
+      const box = node('section', 'card state');
+      box.append(...kids);
+      main.append(box);
+    }
+    document.title = 'HMP Hiring';
+    app.replaceChildren(topBar(null), top, main);
   }
 
   // ---------- sign-in
@@ -436,12 +508,10 @@
       });
       if (error) { btn.disabled = false; showSignIn(error.message); }
     };
-    centered(
-      node('h1', null, 'HMP Hiring'),
-      node('p', null, 'Candidates, interview scores and notes for the team. Use your Handyman Marketing Pros Google account.'),
-      btn,
-      problem ? node('p', 'err', problem) : null
-    );
+    const head = node('div', 'card-head');
+    head.append(node('h2', null, 'Sign in to continue'), node('p', 'muted', 'Use your Handyman Marketing Pros email address, the one ending in @' + TEAM_DOMAIN + '. Only the HMP team can get in.'));
+    stateScreen('HMP Hiring', 'Candidates, interview scores and notes for the team, in one place.',
+      head, btn, problem ? node('p', 'status bad', 'Sign-in didn\u2019t work: ' + problem) : null);
   }
 
   function showNoAccess() {
@@ -449,18 +519,18 @@
     const out = node('button', 'btn', 'Sign out and try another account');
     out.type = 'button';
     out.onclick = signOut;
-    centered(
-      node('h1', null, 'No access'),
-      node('p', null, email + ' can\u2019t see hiring. Sign in with your @' + TEAM_DOMAIN + ' Google account.'),
-      out
-    );
+    const head = node('div', 'card-head');
+    head.append(node('h2', null, 'This account can\u2019t see hiring'), node('p', 'muted', email + ' isn\u2019t a Handyman Marketing Pros Google account. Sign in with the one ending in @' + TEAM_DOMAIN + '.'));
+    stateScreen('HMP Hiring', null, head, out);
   }
 
   function showProblem(message) {
     const again = node('button', 'btn', 'Try again');
     again.type = 'button';
     again.onclick = () => load();
-    centered(node('h1', null, 'Couldn\u2019t load'), node('p', null, message || 'Something went wrong.'), again);
+    const head = node('div', 'card-head');
+    head.append(node('h2', null, 'The candidates didn\u2019t load'), node('p', 'muted', message || 'Something went wrong on the way to the HMP Brain.'));
+    stateScreen('HMP Hiring', null, head, again);
   }
 
   async function signOut() {
@@ -484,11 +554,21 @@
         seen.add(key);
         return true;
       });
+    // Names to keep capitalised in note headings: the fixed list, plus everyone in the data.
+    const proper = new Map(PROPER.map((w) => [w.toLowerCase(), w]));
+    const learn = (text) => String(text || '').split(/[^A-Za-z\u00c0-\u00ff]+/).forEach((w) => {
+      if (w.length > 1 && /^[A-Z\u00c0-\u00de]/.test(w) && !proper.has(w.toLowerCase())) proper.set(w.toLowerCase(), w);
+    });
+    (data.candidates || []).forEach((r) => learn(r.name));
+    (data.scorecards || []).forEach((x) => learn(x.interviewer));
+    data.team_notes.forEach((x) => learn(x.author));
+    learn(data.me);
+    state.proper = proper;
     return data;
   }
 
   async function load(quiet) {
-    if (!quiet) centered(node('p', 'status', 'Loading candidates\u2026'));
+    if (!quiet) stateScreen('HMP Hiring', 'Loading candidates\u2026');
     const { data, error } = await sb.rpc('hiring_site_data');
     if (error) {
       if (error.code === '42501' || /not_hmp_team|permission denied/i.test(error.message || '')) return showNoAccess();
@@ -512,28 +592,28 @@
   // Asks first, with room for a note. onMoved(true) runs once the move is saved, and again with (true, true) once fresh data is in.
   function askMove(r, stage, onMoved) {
     if (!r || !stage || r.stage === stage) return;
-    const dlg = node('dialog', 'move-dialog');
+    const dlg = node('dialog', 'dialog');
     const form = node('form');
     form.method = 'dialog';
-    form.append(node('h2', 'hp-h2', 'Move ' + (r.name || 'this candidate') + ' to ' + stageLabel(stage) + '?'));
-    form.append(node('p', 'hp-muted', 'Now at ' + stageLabel(r.stage) + '. The move is logged with your name. Nothing is sent to the candidate.'));
-    const wrap = node('div', 'form-notes');
+    form.append(node('h2', null, 'Move ' + (r.name || 'this candidate') + ' to ' + stageLabel(stage) + '?'));
+    form.append(node('p', 'muted', 'Now at ' + stageLabel(r.stage) + '. The move is logged with your name. Nothing is sent to the candidate.'));
+    const wrap = node('div', 'field-row');
     const label = node('label', null, CLOSED.includes(stage) ? 'Reason (optional)' : 'Note (optional)');
     label.htmlFor = 'move-note';
-    const ta = node('textarea');
+    const ta = node('textarea', 'field');
     ta.id = 'move-note';
     ta.rows = 3;
     ta.maxLength = 2000;
     wrap.append(label, ta);
-    const status = node('span', 'status bad');
+    const status = node('p', 'status bad');
     status.setAttribute('role', 'alert');
-    const actions = node('div', 'form-actions');
+    const actions = node('div', 'actions');
     const cancel = node('button', 'btn btn-quiet', 'Cancel');
     cancel.type = 'button';
     const go = node('button', 'btn', 'Move to ' + stageLabel(stage));
     go.type = 'submit';
-    actions.append(go, cancel, status);
-    form.append(wrap, actions);
+    actions.append(go, cancel);
+    form.append(wrap, actions, status);
     dlg.append(form);
     document.body.append(dlg);
     cancel.onclick = () => dlg.close();
@@ -563,250 +643,225 @@
     ta.focus();
   }
 
-  // A small menu that moves one candidate. With labelled, it shows the current stage; otherwise it reads "Move to…".
-  function moveSelect(r, onMoved, labelled) {
-    const sel = node('select', 'hp-select move-select');
+  // A small menu that moves one candidate. With current, it shows the stage they are at; otherwise it reads "Move to…".
+  function moveSelect(r, onMoved, current) {
+    const sel = node('select', 'field move');
     sel.setAttribute('aria-label', 'Move ' + (r.name || 'candidate') + ' to another stage');
-    if (!labelled) sel.append(new Option('Move to\u2026', ''));
-    STAGES.forEach(([v, l]) => { if (labelled || v !== r.stage) sel.append(new Option(l, v)); });
-    sel.value = labelled ? r.stage : '';
+    if (!current) sel.append(new Option('Move to\u2026', ''));
+    STAGES.forEach(([v, l]) => { if (current || v !== r.stage) sel.append(new Option(l, v)); });
+    sel.value = current ? r.stage : '';
     sel.onchange = () => {
       const to = sel.value;
-      sel.value = labelled ? r.stage : '';
+      sel.value = current ? r.stage : '';
       askMove(r, to, onMoved);
     };
     return sel;
   }
 
+  // ---------- candidates page
+  function listPage() {
+    const all = rowsOf('candidates');
+    const active = all.filter((r) => !CLOSED.includes(r.stage));
+    const forward = all.filter((r) => isInterviewed(r) || (isScored(r) && !CLOSED.includes(r.stage))).sort(byScore);
+    const roles = Array.from(new Set(all.map((r) => r.role).filter(Boolean)));
+    const lede = plural(active.length, 'person is', 'people are') + ' in the running' + (roles.length === 1 ? ' for ' + roles[0] : '') +
+      ', out of ' + all.length + ' who applied. ' + (forward.length ? plural(forward.length, 'is', 'are') + ' at the interview stage.' : 'No one is at the interview stage yet.');
+
+    const fwd = card('At interview', forward.length ? 'Scores run from 1 to 5. Our score is the team\u2019s average; the AI\u2019s is kept separate.' : null);
+    if (forward.length) {
+      const grid = node('ul', 'people');
+      forward.forEach((r) => {
+        const li = node('li', 'person');
+        const top = node('div', 'person-top');
+        const h = node('h3');
+        h.append(nameLink(r));
+        top.append(h, badge(r));
+        li.append(top, factLines(r));
+        li.append(scoreBoxes(r) || node('p', 'note', 'Not scored yet.'));
+        const acts = node('div', 'actions end');
+        acts.append(link('btn small', isScored(r) ? 'Scores and notes' : 'Open and add scores', candidateUrl(r.application_id)));
+        const vid = videoLink(r, 'Watch video');
+        if (vid) acts.append(vid);
+        li.append(acts);
+        grid.append(li);
+      });
+      fwd.append(grid);
+    } else {
+      fwd.append(node('p', 'note', 'When someone is moved to Interview, they show up here with their scores.'));
+    }
+
+    const everyone = card('Everyone who applied', 'Most recent first. Pick a stage to narrow the list.');
+    const chips = node('div', 'chips');
+    chips.setAttribute('role', 'group');
+    chips.setAttribute('aria-label', 'Show candidates at');
+    const tools = node('div', 'toolbar');
+    const search = node('input', 'field search');
+    search.type = 'search';
+    search.placeholder = 'Search name or location';
+    search.setAttribute('aria-label', 'Search candidates by name or location');
+    search.value = state.filter.q;
+    tools.append(search, checkbox('Only people with a video', state.filter.video, (on) => { state.filter.video = on; draw(); }));
+    const count = node('p', 'small-text');
+    count.setAttribute('role', 'status');
+    const wrap = node('div', 'scroll');
+    const table = node('table', 'table');
+    const thead = node('thead');
+    const hr = node('tr');
+    ['Candidate', 'Video', 'Location', 'Stage', 'Experience', 'Source', 'Applied', 'Our score', 'AI score'].forEach((t, i) => {
+      const th = node('th', i > 6 ? 'num' : null, t);
+      th.scope = 'col';
+      hr.append(th);
+    });
+    thead.append(hr);
+    const tbody = node('tbody');
+    table.append(thead, tbody);
+    wrap.append(table);
+    everyone.append(chips, tools, count, wrap);
+
+    const inStage = (r, key) => key === 'all' || (key === 'active' ? !CLOSED.includes(r.stage) : r.stage === key);
+    function draw() {
+      const f = state.filter;
+      const q = f.q.trim().toLowerCase();
+      const options = [['active', 'In the running']].concat(STAGES.filter(([v]) => all.some((r) => r.stage === v)).map(([v, l]) => [v, l]), [['all', 'Everyone']]);
+      if (!options.some((o) => o[0] === f.stage)) f.stage = 'active';
+      chips.replaceChildren(...options.map(([key, label]) => {
+        const b = node('button', 'chip');
+        b.type = 'button';
+        b.setAttribute('aria-pressed', f.stage === key ? 'true' : 'false');
+        b.append(label, node('span', 'chip-n', String(all.filter((r) => inStage(r, key)).length)));
+        b.onclick = () => { f.stage = key; draw(); };
+        return b;
+      }));
+      const rows = all.filter((r) => inStage(r, f.stage) && (!f.video || hasVideo(r)) && matches(r, q));
+      const pool = all.filter((r) => inStage(r, f.stage)).length;
+      count.textContent = rows.length === pool ? 'Showing ' + plural(pool, 'person', 'people') + '.' : 'Showing ' + rows.length + ' of ' + pool + '.';
+      tbody.replaceChildren(...rows.map((r) => {
+        const tr = node('tr');
+        const cell = (cls, ...kids) => { const td = node('td', cls); td.append(...kids); return td; };
+        tr.append(
+          cell('cand', nameLink(r)),
+          cell(null, videoLink(r, 'Watch') || node('span', 'none', '\u2014')),
+          cell('nowrap', r.location || '\u2014'),
+          cell(null, badge(r)),
+          cell('nowrap', r.experience || '\u2014'),
+          cell(null, r.channel || '\u2014'),
+          cell('nowrap', dateOf(r.applied_at) || '\u2014'),
+          cell(has(r.our_score) ? 'num' : 'num none', fmtScore(r.our_score)),
+          cell(has(r.ai_score) ? 'num' : 'num none', fmtScore(r.ai_score))
+        );
+        return tr;
+      }));
+      if (!rows.length) {
+        const tr = node('tr');
+        const td = node('td', 'none', 'No one matches. Try another stage or clear the search.');
+        td.colSpan = 9;
+        tr.append(td);
+        tbody.append(tr);
+      }
+    }
+    search.oninput = () => { state.filter.q = search.value; draw(); };
+    draw();
+
+    frame('list', { title: 'Candidates', lede, lift: true }, fwd, everyone);
+  }
+
   // ---------- board page
   function boardPage() {
-    const head = node('div');
-    head.append(node('h1', 'page-title', 'Board'));
-    head.append(node('p', 'page-lede', 'Every candidate by stage. Drag a card to another column to move someone, or use the Move menu on the card. Each move is logged with your name.'));
-
-    const controls = node('div', 'hp-controls');
-    const search = node('input', 'hp-search');
+    const tools = node('div', 'toolbar');
+    const search = node('input', 'field search');
     search.type = 'search';
     search.placeholder = 'Search name or location';
     search.setAttribute('aria-label', 'Search the board by name or location');
     search.value = state.board.q;
-    const closedLabel = node('label', 'hp-check');
-    const closedBox = node('input');
-    closedBox.type = 'checkbox';
-    closedBox.checked = state.board.closed;
-    closedLabel.append(closedBox, ' Show rejected and withdrawn cards');
-    const vidLabel = node('label', 'hp-check');
-    const vidBox = node('input');
-    vidBox.type = 'checkbox';
-    vidBox.checked = state.board.video;
-    vidLabel.append(vidBox, ' Only people with a video');
     const status = node('span', 'status');
     status.setAttribute('role', 'status');
-    controls.append(search, vidLabel, closedLabel, status);
+    tools.append(search,
+      checkbox('Only people with a video', state.board.video, (on) => { state.board.video = on; draw(); }),
+      checkbox('Show rejected and withdrawn cards', state.board.closed, (on) => { state.board.closed = on; draw(); }),
+      status);
 
     const board = node('div', 'kb');
     let dragging = null;
 
-    const card = (r, redraw) => {
+    const cardFor = (r, redraw) => {
       const el = node('article', 'kb-card');
       el.draggable = true;
-      const topRow = node('div', 'kb-top');
-      topRow.append(nameButton(r, 'kb-name'));
+      const top = node('div', 'kb-top');
+      top.append(nameLink(r));
       const vid = videoLink(r, 'Video');
-      if (vid) topRow.append(vid);
-      el.append(topRow);
-      const facts = [r.location, r.experience].filter(Boolean).join(' \u00b7 ');
-      if (facts) el.append(node('p', 'kb-facts', facts));
-      const when = dateOf(r.applied_at);
-      const src = [r.channel, when ? 'applied ' + when : ''].filter(Boolean).join(' \u00b7 ');
-      if (src) el.append(node('p', 'kb-facts', src));
-      const sl = scoreLine(r);
-      if (sl) { sl.className = 'kb-scores'; el.append(sl); }
+      if (vid) top.append(vid);
+      el.append(top, factLines(r, true));
+      if (has(r.our_score) || has(r.ai_score)) {
+        const s = node('p', 'kb-scores');
+        if (has(r.our_score)) s.append(node('span', null, 'Our score '), node('b', null, fmtScore(r.our_score)));
+        if (has(r.our_score) && has(r.ai_score)) s.append(node('span', 'sep'));
+        if (has(r.ai_score)) s.append(node('span', null, 'AI '), node('b', null, fmtScore(r.ai_score)));
+        el.append(s);
+      }
       el.append(moveSelect(r, redraw));
       el.addEventListener('dragstart', (ev) => {
         dragging = r;
-        el.classList.add('kb-dragging');
+        el.classList.add('dragging');
         ev.dataTransfer.effectAllowed = 'move';
         ev.dataTransfer.setData('text/plain', String(r.application_id));
       });
       el.addEventListener('dragend', () => {
-        el.classList.remove('kb-dragging');
-        board.querySelectorAll('.kb-over').forEach((c) => c.classList.remove('kb-over'));
+        el.classList.remove('dragging');
+        board.querySelectorAll('.over').forEach((c) => c.classList.remove('over'));
         setTimeout(() => { dragging = null; }, 0);
       });
       return el;
     };
 
-    const draw = () => {
+    function draw() {
       const all = rowsOf('candidates');
       const q = state.board.q.trim().toLowerCase();
-      const match = (r) => (!state.board.video || hasVideo(r)) && (!q || ((r.name || '') + ' ' + (r.location || '')).toLowerCase().includes(q));
+      const match = (r) => (!state.board.video || hasVideo(r)) && matches(r, q);
       const filtered = !!q || state.board.video;
       const redraw = (moved, fresh) => {
         if (moved && !fresh) { status.className = 'status good'; status.textContent = 'Moved.'; }
         if (moved && !(fresh && document.querySelector('dialog[open]'))) draw();
       };
-      board.replaceChildren(...STAGES.map(([stage, label]) => {
+      board.replaceChildren(...STAGES.map(([stage, label, kind]) => {
         const closed = CLOSED.includes(stage);
         const inStage = all.filter((r) => r.stage === stage);
         const shown = inStage.filter(match).sort((a, b) => String(b.applied_at || '').localeCompare(String(a.applied_at || '')));
         const folded = closed && !state.board.closed;
-        const col = node('section', 'kb-col' + (closed ? ' kb-closed' : '') + (folded || !inStage.length ? ' kb-thin' : ''));
+        const col = node('section', 'kb-col' + (folded || !inStage.length ? ' thin' : ''));
         col.dataset.stage = stage;
-        col.setAttribute('aria-label', label + ', ' + inStage.length + (inStage.length === 1 ? ' candidate' : ' candidates'));
+        col.dataset.kind = kind;
+        col.setAttribute('aria-label', label + ', ' + plural(inStage.length, 'candidate', 'candidates'));
         const top = node('header', 'kb-head');
-        top.append(node('h2', 'kb-title', label), node('span', 'kb-count', filtered && !folded ? shown.length + ' of ' + inStage.length : String(inStage.length)));
+        top.append(node('h2', null, label), node('span', 'kb-count', filtered && !folded ? shown.length + ' of ' + inStage.length : String(inStage.length)));
         const list = node('div', 'kb-list');
         if (folded) list.append(node('p', 'kb-empty', 'Cards hidden. Drop one here to move it.'));
         else if (!shown.length) list.append(node('p', 'kb-empty', inStage.length ? 'No match.' : 'No one here.'));
-        else list.append(...shown.map((r) => card(r, redraw)));
+        else list.append(...shown.map((r) => cardFor(r, redraw)));
         col.append(top, list);
         col.addEventListener('dragover', (ev) => {
           if (!dragging || dragging.stage === stage) return;
           ev.preventDefault();
           ev.dataTransfer.dropEffect = 'move';
-          col.classList.add('kb-over');
+          col.classList.add('over');
         });
-        col.addEventListener('dragleave', (ev) => { if (!col.contains(ev.relatedTarget)) col.classList.remove('kb-over'); });
+        col.addEventListener('dragleave', (ev) => { if (!col.contains(ev.relatedTarget)) col.classList.remove('over'); });
         col.addEventListener('drop', (ev) => {
           ev.preventDefault();
-          col.classList.remove('kb-over');
+          col.classList.remove('over');
           const r = dragging;
           dragging = null;
           if (r) askMove(r, stage, redraw);
         });
         return col;
       }));
-    };
+    }
     search.oninput = () => { state.board.q = search.value; draw(); };
-    closedBox.onchange = () => { state.board.closed = closedBox.checked; draw(); };
-    vidBox.onchange = () => { state.board.video = vidBox.checked; draw(); };
     draw();
 
     // Other people move cards too: when this tab is looked at again, read the board again.
     state.onVisible = () => { refresh().then((ok) => { if (ok && !document.querySelector('dialog[open]')) draw(); }); };
 
-    frame('board', head, controls, board);
-  }
-
-  // ---------- candidates page
-  function listPage() {
-    const all = rowsOf('candidates');
-    const active = all.filter((r) => !['rejected', 'withdrawn'].includes(r.stage));
-    const forward = all.filter((r) => isInterviewed(r) || isScored(r)).sort(byScore);
-    const roles = Array.from(new Set(all.map((r) => r.role).filter(Boolean)));
-
-    const head = node('div');
-    head.append(node('h1', 'page-title', 'Candidates'));
-    head.append(node('p', 'page-lede',
-      all.length + ' people have applied' + (roles.length === 1 ? ' for ' + roles[0] : '') + '. ' +
-      active.length + ' are still in the running and ' + all.filter(isInterviewed).length + ' are at the interview stage or later.'));
-
-    const fwd = section('Interviewing', 'Everyone at the interview stage or later, or with any scores. Open a candidate to see scores and notes or add your own.');
-    if (forward.length) {
-      const grid = node('div', 'hp-people');
-      forward.forEach((r) => {
-        const card = node('div', 'hp-person');
-        const top = node('div', 'hp-person-head');
-        top.append(nameButton(r, 'hp-person-name'), badge(r));
-        card.append(top);
-        card.append(node('p', 'hp-muted', [r.location, r.experience, r.channel].filter(Boolean).join(' · ')));
-        const sl = scoreLine(r);
-        card.append(sl || node('p', 'hp-person-line hp-cmp-none', 'Not scored yet'));
-        const open = node('a', 'hp-morebtn', 'Scores and notes');
-        open.href = candidateUrl(r.application_id);
-        const acts = node('div', 'card-actions');
-        acts.append(open);
-        const vid = videoLink(r, 'Watch video');
-        if (vid) acts.append(vid);
-        card.append(acts);
-        grid.append(card);
-      });
-      fwd.append(grid);
-    } else {
-      fwd.append(node('p', 'hp-muted', 'No one has reached the interview stage yet.'));
-    }
-
-    const everyone = section('Everyone', 'Most recent first.');
-    const controls = node('div', 'hp-controls');
-    const stageSel = node('select', 'hp-select');
-    stageSel.setAttribute('aria-label', 'Stage');
-    const stages = Array.from(new Map(all.map((r) => [r.stage, r.stage_label])));
-    stageSel.append(new Option('All stages', ''), ...stages.map(([v, l]) => new Option(l + ' (' + all.filter((r) => r.stage === v).length + ')', v)));
-    stageSel.value = state.filter.stage;
-    const search = node('input', 'hp-search');
-    search.type = 'search';
-    search.placeholder = 'Search name or location';
-    search.setAttribute('aria-label', 'Search candidates by name or location');
-    search.value = state.filter.q;
-    const rejLabel = node('label', 'hp-check');
-    const rej = node('input');
-    rej.type = 'checkbox';
-    rej.checked = state.filter.rejected;
-    rejLabel.append(rej, ' Include rejected and withdrawn');
-    const vidLabel = node('label', 'hp-check');
-    const vidBox = node('input');
-    vidBox.type = 'checkbox';
-    vidBox.checked = state.filter.video;
-    vidLabel.append(vidBox, ' Only people with a video');
-    controls.append(stageSel, search, vidLabel, rejLabel);
-    const count = node('p', 'hp-muted');
-    const wrap = node('div', 'hp-scroll');
-    const table = node('table', 'hp-table');
-    const thead = node('thead');
-    const hr = node('tr');
-    ['Candidate', 'Video', 'Location', 'Stage', 'Experience', 'Heard via', 'Applied', 'Our score', 'AI score'].forEach((h) => hr.append(node('th', null, h)));
-    thead.append(hr);
-    const tbody = node('tbody');
-    table.append(thead, tbody);
-    wrap.append(table);
-    everyone.append(controls, count, wrap);
-
-    const draw = () => {
-      const f = state.filter;
-      const q = f.q.trim().toLowerCase();
-      const rows = all.filter((r) =>
-        (f.stage ? r.stage === f.stage : (f.rejected || !['rejected', 'withdrawn'].includes(r.stage))) &&
-        (!f.video || hasVideo(r)) &&
-        (!q || ((r.name || '') + ' ' + (r.location || '')).toLowerCase().includes(q)));
-      count.textContent = rows.length === all.length ? 'Showing all ' + all.length + '.' : 'Showing ' + rows.length + ' of ' + all.length + '.';
-      tbody.replaceChildren(...rows.map((r) => {
-        const tr = node('tr');
-        const nameCell = node('td');
-        nameCell.append(nameButton(r));
-        const stageCell = node('td');
-        stageCell.append(badge(r));
-        const vidCell = node('td');
-        vidCell.append(videoLink(r, 'Watch') || node('span', 'hp-cmp-none', '\u2014'));
-        const when = r.applied_at ? new Date(r.applied_at) : null;
-        tr.append(
-          nameCell,
-          vidCell,
-          node('td', null, r.location || '—'),
-          stageCell,
-          node('td', 'hp-nowrap', r.experience || '—'),
-          node('td', null, r.channel || '—'),
-          node('td', 'hp-nowrap', when && !isNaN(when) ? fmtApplied(when) : '—'),
-          node('td', 'hp-numcell', fmtScore(r.our_score)),
-          node('td', 'hp-numcell', fmtScore(r.ai_score))
-        );
-        return tr;
-      }));
-      if (!rows.length) {
-        const tr = node('tr');
-        const td = node('td', 'hp-muted', 'No candidates match.');
-        td.colSpan = 9;
-        tr.append(td);
-        tbody.append(tr);
-      }
-    };
-    stageSel.onchange = () => { state.filter.stage = stageSel.value; draw(); };
-    search.oninput = () => { state.filter.q = search.value; draw(); };
-    rej.onchange = () => { state.filter.rejected = rej.checked; draw(); };
-    vidBox.onchange = () => { state.filter.video = vidBox.checked; draw(); };
-    draw();
-
-    frame('list', head, fwd, everyone);
+    frame('board', { title: 'Board', lede: 'Drag a card to another column to move someone, or use the Move menu on the card. Every move is logged with your name.', slim: true, wide: true }, tools, board);
   }
 
   // ---------- compare page
@@ -815,64 +870,50 @@
     const scored = all.filter(isScored).sort(byScore);
     const waiting = all.filter((r) => isInterviewed(r) && !isScored(r));
 
-    const head = node('div');
-    head.append(node('h1', 'page-title', 'Compare candidates'));
-    head.append(node('p', 'page-lede', 'Scores run from 1 to 5. Our score is the team\u2019s average and never includes the AI, which has its own column.'));
-
-    const scores = section('Scores, side by side', 'Click an area to see the notes behind its scores.');
-    const holder = node('div', 'hp-scroll hp-cmp');
-    const toggle = node('label', 'hp-check');
-    const box = node('input');
-    box.type = 'checkbox';
-    box.checked = state.allNotes;
-    toggle.append(box, ' Show the notes behind every score');
-    const controls = node('div', 'hp-controls');
-    controls.append(toggle);
+    const scores = card('Scores, side by side', 'Select an area to see the notes behind its scores.');
+    const holder = node('div', 'scroll');
     const drawMatrix = () => {
       const table = scoreMatrix(scored, { names: true, allNotes: state.allNotes, toggle: drawMatrix });
-      holder.replaceChildren(table || node('p', 'hp-muted', 'No one has been scored yet.'));
+      holder.replaceChildren(table || node('p', 'note', 'No one has been scored yet. Scores show up here as soon as someone adds them on a candidate\u2019s page.'));
     };
-    box.onchange = () => { state.allNotes = box.checked; drawMatrix(); };
     drawMatrix();
-    scores.append(controls, holder);
-    const legend = node('p', 'hp-muted');
-    legend.append(node('span', 'hp-legend'), 'An orange AI score is 2 or more points away from the team\u2019s.');
-    scores.append(legend);
+    scores.append(checkbox('Show the notes behind every score', state.allNotes, (on) => { state.allNotes = on; drawMatrix(); }), holder);
+    if (scored.length) scores.append(matrixLegend());
 
     let wait = null;
     if (waiting.length) {
-      wait = section('Interviewed, not scored yet');
-      const list = node('div', 'hp-waiting');
+      wait = card('Interviewed, not scored yet', 'Open a candidate to add your scores.');
+      const list = node('ul', 'rows');
       waiting.forEach((r) => {
-        const item = node('div', 'hp-waiting-item');
-        item.append(nameButton(r), badge(r));
+        const li = node('li');
+        li.append(nameLink(r), badge(r));
         const vid = videoLink(r, 'Video');
-        if (vid) item.append(vid);
-        list.append(item);
+        if (vid) li.append(vid);
+        list.append(li);
       });
       wait.append(list);
     }
 
-    const notes = section('Interview notes', 'Each person\u2019s notes in full, next to the AI\u2019s assessment.');
+    const notes = card('Interview notes', 'Each person\u2019s notes in full, next to the AI\u2019s assessment.');
     let any = false;
     scored.forEach((r) => {
       const id = String(r.application_id);
       const cards = interviewCards(id);
       if (!cards.length) return;
       any = true;
-      const det = node('details', 'hp-cn');
+      const det = node('details', 'fold');
       det.open = state.openNotes.has(id) ? state.openNotes.get(id) : scored.length <= 2;
       det.addEventListener('toggle', () => { state.openNotes.set(id, det.open); });
-      const sum = node('summary', null, r.name || '—');
-      sum.append(node('span', null, ' · ' + (cards.length === 1 ? '1 set of notes' : cards.length + ' sets of notes')));
-      const grid = node('div', 'hp-notegrid');
+      const sum = node('summary');
+      sum.append(node('h3', null, r.name || '\u2014'), node('span', 'small-text', plural(cards.length, 'set of notes', 'sets of notes')));
+      const grid = node('div', 'notegrid');
       grid.append(...cards);
       det.append(sum, grid);
       notes.append(det);
     });
-    if (!any) notes.append(node('p', 'hp-muted', 'No interview notes yet.'));
+    if (!any) notes.append(node('p', 'note', 'No interview notes yet.'));
 
-    frame('compare', head, scores, wait, notes);
+    frame('compare', { title: 'Compare candidates', lede: 'Everyone with scores, side by side. Our score is the team\u2019s average and never includes the AI, which has its own column.', lift: true }, scores, wait, notes);
   }
 
   // ---------- candidate page
@@ -883,10 +924,13 @@
     const areas = (state.data.areas || []).slice();
     mine.forEach((x) => { if (!areas.includes(x.area)) areas.push(x.area); });
 
-    const det = node('details', 'hp-card scoreform');
+    const det = node('details', 'card fold form');
+    det.id = 'your-scores';
     det.open = !mine.length && isInterviewed(r);
-    det.append(node('summary', null, mine.length ? 'Update your scores (' + me + ')' : 'Add your scores (' + me + ')'));
-    det.append(node('p', 'hp-muted', 'Score each area from 1 to 5, or leave it blank. Saving again replaces your earlier scores; other people\u2019s are never changed.'));
+    const sum = node('summary');
+    sum.append(node('h2', null, mine.length ? 'Update your scores' : 'Add your scores'), node('span', 'small-text', 'Saved as ' + me));
+    det.append(sum);
+    det.append(node('p', 'muted', 'Score each area from 1 to 5, or leave it blank. Saving again replaces your earlier scores. Nobody else\u2019s are changed.'));
 
     const grid = node('div', 'form-grid');
     const grown = [];
@@ -896,7 +940,7 @@
       const id = 'sc-' + i;
       const label = node('label', null, area);
       label.htmlFor = id;
-      const sel = node('select');
+      const sel = node('select', 'field');
       sel.id = id;
       sel.append(new Option('No score', ''), ...SCORE_CHOICES.map((v) => new Option(v, v)), new Option('N/A', 'na'));
       if (prev && has(prev.score)) {
@@ -906,7 +950,7 @@
       } else if (prev && prev.score_text) {
         sel.value = 'na';
       }
-      const note = node('textarea');
+      const note = node('textarea', 'field');
       note.rows = 1;
       note.placeholder = 'Why (optional)';
       note.setAttribute('aria-label', 'Note for ' + area);
@@ -919,10 +963,10 @@
     });
     det.append(grid);
 
-    const notesWrap = node('div', 'form-notes');
+    const notesWrap = node('div', 'field-row');
     const nl = node('label', null, 'Your interview notes (optional)');
     nl.htmlFor = 'sc-notes';
-    const ta = node('textarea');
+    const ta = node('textarea', 'field tall');
     ta.id = 'sc-notes';
     ta.maxLength = 8000;
     ta.placeholder = 'What you liked, your concerns, what you didn\u2019t get to ask. Start a line with "- " for a bullet.';
@@ -931,8 +975,8 @@
     notesWrap.append(nl, ta);
     det.append(notesWrap);
 
-    const actions = node('div', 'form-actions');
-    const save = node('button', 'btn', 'Save');
+    const actions = node('div', 'actions');
+    const save = node('button', 'btn', 'Save scores');
     save.type = 'button';
     const status = node('span', 'status');
     status.setAttribute('role', 'status');
@@ -969,37 +1013,30 @@
         status.textContent = 'Not saved: ' + error.message;
         return;
       }
-      state.flash = 'Saved. Thanks, ' + me + '.';
+      state.flash = 'Scores saved. Thanks, ' + me + '.';
       await load(true);
     };
     return det;
   }
 
   function documents(r) {
-    const s = section('Documents', 'The interview transcript, resume and anything the agency sent.');
-    s.classList.add('docs');
-    const holder = node('div');
+    const s = card('Documents', 'The interview transcript, the resume and anything the agency sent.', 'documents');
+    const holder = node('div', 'docs');
     holder.append(node('p', 'status', 'Loading\u2026'));
     s.append(holder);
     const id = String(r.application_id);
     const show = (rows) => {
-      if (!rows.length) { holder.replaceChildren(node('p', 'hp-muted', 'Nothing saved for this candidate yet.')); return; }
+      if (!rows.length) { holder.replaceChildren(node('p', 'note', 'Nothing is saved for this candidate yet.')); return; }
       holder.replaceChildren(...rows.map((d) => {
-        const det = node('details');
+        const det = node('details', 'fold');
         const kind = d.metadata && d.metadata.kind;
         const label = (DOC_KINDS.find((k) => k[0] === kind) || [null, 'Document'])[1];
-        det.append(node('summary', null, label + (d.occurred_at ? ' · ' + dateOf(d.occurred_at) : '')));
-        if (d.summary) det.append(node('p', 'hp-muted', d.summary));
+        const sum = node('summary');
+        sum.append(node('h3', null, label), node('span', 'small-text', dateOf(d.occurred_at)));
+        det.append(sum);
+        if (d.summary) det.append(node('p', 'muted', d.summary));
         const url = d.metadata && d.metadata.recording_url;
-        if (isLink(url)) {
-          const a = node('a', null, 'Open the recording');
-          a.href = url;
-          a.target = '_blank';
-          a.rel = 'noopener noreferrer';
-          const p = node('p', 'hp-person-line');
-          p.append(a);
-          det.append(p);
-        }
+        if (isLink(url)) det.append(link('btn small quiet', 'Open the recording', url, true));
         det.append(node('div', 'doc-body', d.raw_text || ''));
         return det;
       }));
@@ -1012,7 +1049,7 @@
         .eq('application_id', Number(id))
         .order('occurred_at', { ascending: false })
         .then(({ data, error }) => {
-          if (error) { holder.replaceChildren(node('p', 'status bad', 'Couldn\u2019t load the documents: ' + error.message)); return; }
+          if (error) { holder.replaceChildren(node('p', 'status bad', 'The documents didn\u2019t load: ' + error.message)); return; }
           const kinds = DOC_KINDS.map((k) => k[0]);
           const docs = (data || []).filter((d) => d.metadata && kinds.includes(d.metadata.kind) && d.raw_text);
           state.docs.set(id, docs);
@@ -1025,22 +1062,35 @@
   function candidatePage(id) {
     const r = rowsOf('candidates').find(sameId(id));
     if (!r) {
-      const back = node('a', 'back', '\u2190 All candidates');
-      back.href = '#/';
-      return frame('', back, node('p', 'status', 'That candidate isn\u2019t in the list.'));
+      const box = card('That candidate isn\u2019t in the list', 'The link may be old, or the candidate was removed.');
+      box.append(link('btn', 'See all candidates', '#/'));
+      return frame('', { title: 'Not found', lift: true }, box);
     }
-    const back = node('a', 'back', '\u2190 All candidates');
-    back.href = '#/';
 
-    const head = node('section', 'hp-card');
-    const top = node('div', 'hp-person-head');
-    let stageBadge = badge(r);
-    top.append(node('h1', 'page-title', r.name || '—'), stageBadge);
-    head.append(top);
-    head.append(node('p', 'page-lede', [r.role, r.location, r.channel, r.experience].filter(Boolean).join(' · ')));
-    const stageRow = node('div', 'stage-row');
+    // Summary: the facts and actions on the left, the two scores on the right.
+    const summary = node('section', 'card split');
+    const left = node('div', 'col-3');
+    const facts = node('dl', 'facts');
+    const fact = (label, value) => { if (value) facts.append(node('dt', null, label), node('dd', null, value)); };
+    fact('Location', r.location);
+    fact('Experience', r.experience);
+    fact('Came through', r.channel);
+    fact('Applied', dateOf(r.applied_at));
+    fact('Interview', r.interview);
+    left.append(facts);
+    const acts = node('div', 'actions');
+    const vid = videoLink(r, 'Watch video', 'big');
+    if (vid) acts.append(vid);
+    if (isLink(r.resume_url)) acts.append(link('btn btn-quiet', 'Resume', r.resume_url, true));
+    if (isLink(r.linkedin_url)) acts.append(link('btn btn-quiet', 'LinkedIn', r.linkedin_url, true));
+    if (acts.childElementCount) left.append(acts);
+
+    const right = node('div', 'col-2');
+    right.append(scoreBoxes(r) || node('p', 'note', 'Not scored yet. Add your scores below.'));
+    const stageRow = node('div', 'field-row');
     const stageStatus = node('span', 'status good');
     stageStatus.setAttribute('role', 'status');
+    let stageBadge = badge(r);
     const drawStage = (moved, fresh) => {
       const fresher = badge(r);
       stageBadge.replaceWith(fresher);
@@ -1053,63 +1103,72 @@
       if (moved && !fresh) stageStatus.textContent = 'Moved to ' + stageLabel(r.stage) + '.';
     };
     drawStage(false);
-    head.append(stageRow);
-    const l = links(r);
-    if (l.childElementCount) { const p = node('div', 'hp-person-line'); p.append(l); head.append(p); }
-    if (r.interview) head.append(node('p', 'hp-muted', r.interview));
-    const two = node('div', 'hp-twoscores');
-    [['Our score', r.our_score, 'Average of every 1 to 5 score the team gave'], ['AI score', r.ai_score, 'Claude\u2019s average, counted separately']].forEach(([label, v, help]) => {
-      const t = node('div');
-      t.append(node('div', 'hp-tile-label', label), node('div', 'hp-our-num', fmtScore(v)), node('p', 'hp-muted', help));
-      two.append(t);
-    });
-    head.append(two);
+    right.append(stageRow);
+    summary.append(left, right);
 
     let flash = null;
     if (state.flash) {
-      flash = node('p', 'status good', state.flash);
+      flash = node('p', 'note good', state.flash);
       flash.setAttribute('role', 'status');
       state.flash = '';
     }
 
-    const scores = section('Scores', 'Each interviewer\u2019s latest scorecard with the notes behind it. The AI has its own column.');
+    const scores = card('Scores', 'Each interviewer\u2019s latest scores with the notes behind them. The AI has its own column.', 'scores');
     const matrix = scoreMatrix([r], { names: false, allNotes: true });
     if (matrix) {
-      const wrap = node('div', 'hp-scroll');
+      const wrap = node('div', 'scroll');
       wrap.append(matrix);
-      const legend = node('p', 'hp-muted');
-      legend.append(node('span', 'hp-legend'), 'An orange AI score is 2 or more points away from the team\u2019s.');
-      scores.append(wrap, legend);
+      scores.append(wrap, matrixLegend());
     } else {
-      scores.append(node('p', 'hp-muted', 'No scores yet.'));
+      scores.append(node('p', 'note', 'No scores yet.'));
     }
 
-    const notes = section('Interview notes', 'Each person\u2019s notes in full, next to the AI\u2019s assessment.');
+    const form = scoreForm(r);
+
+    const notes = card('Interview notes', 'Each person\u2019s notes in full, next to the AI\u2019s assessment.', 'notes');
     const cards = interviewCards(String(r.application_id));
     if (cards.length) {
-      const grid = node('div', 'hp-notegrid');
+      const grid = node('div', 'notegrid');
       grid.append(...cards);
       notes.append(grid);
     } else {
-      notes.append(node('p', 'hp-muted', 'No interview notes yet.'));
+      notes.append(node('p', 'note', 'No interview notes yet. Add yours with your scores.'));
     }
 
-    const others = otherNotes(String(r.application_id), true);
+    const others = otherNotes(String(r.application_id));
     let other = null;
     if (others.length || r.notes) {
-      other = section('Other notes', 'Interviews, recaps and anything else the team logged, newest first.');
+      other = card('Other notes', 'Interviews, recaps and anything else the team logged, newest first.', 'other');
       if (others.length) {
-        const list = node('div', 'hp-notes');
+        const list = node('ul', 'onotes');
         list.append(...others);
         other.append(list);
       }
       if (r.notes) {
-        other.append(node('h3', 'hp-h3', 'Application notes'));
-        other.append(rich(r.notes));
+        const appNotes = node('div', 'why');
+        appNotes.append(node('h3', null, 'Application notes'), rich(r.notes));
+        other.append(appNotes);
       }
     }
 
-    frame('', back, head, flash, scores, scoreForm(r), notes, other, documents(r));
+    const docs = documents(r);
+
+    // Jump links: this page is long.
+    const jump = node('nav', 'jump');
+    jump.setAttribute('aria-label', 'On this page');
+    [[scores, 'Scores'], [form, 'Your scores'], [notes, 'Interview notes'], [other, 'Other notes'], [docs, 'Documents']].forEach(([target, label]) => {
+      if (!target) return;
+      const b = node('button', 'chip', label);
+      b.type = 'button';
+      b.onclick = () => {
+        if (target.tagName === 'DETAILS') target.open = true;
+        target.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
+      };
+      jump.append(b);
+    });
+
+    frame('', { title: r.name || 'Candidate', lede: r.role || null, back: ['\u2190 All candidates', '#/'], badge: stageBadge, lift: true },
+      summary, jump, flash, scores, form, notes, other, docs);
   }
 
   // ---------- routing
