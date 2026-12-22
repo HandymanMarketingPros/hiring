@@ -14,13 +14,14 @@ This repository is public, and that is fine: it holds only the page's code. No c
 
 - **Candidates**: everyone who is interviewing or scored, then the full list with a stage filter and search.
 - **A candidate**: scores from each interviewer with the notes behind them, the AI's separate assessment, interview notes, the transcript and resume, and a form to add or update your own scores and notes.
+- **Board**: every candidate as a card in a column for their stage. Drag a card to another column, or use the Move menu on the card, to move someone. Each move asks for an optional note and is logged with the mover's name. Nothing is sent to the candidate.
 - **Compare**: scored candidates side by side.
 
 ## How it works
 
 - `index.html`, `styles.css`, `app.js`: the whole site. No build step.
 - `vendor/supabase.js`: supabase-js 2.121.0, kept here so the site does not depend on a CDN.
-- Data comes from three functions in the HMP Brain (Supabase): `hiring_site_data()` reads everything the pages show, `save_hiring_scorecard()` adds a scorecard and notes under the signed-in person's name, and `is_hmp_team()` is the access rule the hiring tables use.
+- Data comes from a few functions in the HMP Brain (Supabase): `hiring_site_data()` reads everything the pages show, `save_hiring_scorecard()` adds a scorecard and notes under the signed-in person's name, `move_hiring_stage()` moves a candidate to another stage and logs it under their name, and `is_hmp_team()` is the access rule the hiring tables use.
 - "Our score" is the average of every 1 to 5 score the team gave. The AI's score is always shown separately and never counts toward it. Both are worked out in the database.
 
 ## Changing it

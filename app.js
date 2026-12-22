@@ -20,6 +20,14 @@
     ['video_intro_transcript', 'Video introduction'],
   ];
   const SCORE_CHOICES = ['5', '4.5', '4', '3.5', '3', '2.5', '2', '1.5', '1'];
+  // The hiring stages, in board order. The last two are the closed ones.
+  const STAGES = [
+    ['applied', 'Applied'], ['screening', 'Screening'], ['loom_requested', 'Video requested'], ['loom_received', 'Video received'],
+    ['interview', 'Interview'], ['offer', 'Offer'], ['hired', 'Hired'], ['rejected', 'Rejected'], ['withdrawn', 'Withdrawn'],
+  ];
+  const CLOSED = ['rejected', 'withdrawn'];
+  const stageLabel = (stage) => (STAGES.find((x) => x[0] === stage) || [stage, stage])[1];
+  const STALE_MS = 2 * 60 * 1000;
 
   const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
     auth: { flowType: 'pkce', persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
@@ -33,6 +41,9 @@
     allNotes: false,
     docs: new Map(),
     filter: { stage: '', q: '', rejected: false },
+    board: { q: '', closed: false },
+    loadedAt: 0,
+    onVisible: null,
     flash: '',
   };
 
@@ -349,13 +360,13 @@
   // ---------- page frame
   function frame(current, ...content) {
     const top = node('header', 'site-top');
-    const inner = node('div', 'site-top-in');
+    const inner = node('div', current === 'board' ? 'site-top-in site-wide' : 'site-top-in');
     const brand = node('a', 'site-brand', 'HMP ');
     brand.href = '#/';
     brand.append(node('span', null, 'Hiring'));
     const nav = node('nav', 'site-nav');
     nav.setAttribute('aria-label', 'Pages');
-    [['#/', 'Candidates', 'list'], ['#/compare', 'Compare', 'compare']].forEach(([href, label, key]) => {
+    [['#/', 'Candidates', 'list'], ['#/board', 'Board', 'board'], ['#/compare', 'Compare', 'compare']].forEach(([href, label, key]) => {
       const a = node('a', null, label);
       a.href = href;
       if (key === current) a.setAttribute('aria-current', 'page');
@@ -370,7 +381,7 @@
     user.append(out);
     inner.append(brand, nav, user);
     top.append(inner);
-    const main = node('main', 'site-main');
+    const main = node('main', current === 'board' ? 'site-main site-wide' : 'site-main');
     main.append(...content.filter(Boolean));
     app.replaceChildren(top, main);
     window.scrollTo(0, 0);
@@ -457,7 +468,187 @@
       return showProblem(error.message);
     }
     state.data = prepare(data || {});
+    state.loadedAt = Date.now();
     route();
+  }
+
+  // Reads the data again without redrawing the page. True when it worked.
+  async function refresh() {
+    const { data, error } = await sb.rpc('hiring_site_data');
+    if (error || !data) return false;
+    state.data = prepare(data);
+    state.loadedAt = Date.now();
+    return true;
+  }
+
+  // ---------- moving a candidate to another stage
+  // Asks first, with room for a note. onMoved(true) runs once the move is saved, and again with (true, true) once fresh data is in.
+  function askMove(r, stage, onMoved) {
+    if (!r || !stage || r.stage === stage) return;
+    const dlg = node('dialog', 'move-dialog');
+    const form = node('form');
+    form.method = 'dialog';
+    form.append(node('h2', 'hp-h2', 'Move ' + (r.name || 'this candidate') + ' to ' + stageLabel(stage) + '?'));
+    form.append(node('p', 'hp-muted', 'Now at ' + stageLabel(r.stage) + '. The move is logged with your name. Nothing is sent to the candidate.'));
+    const wrap = node('div', 'form-notes');
+    const label = node('label', null, CLOSED.includes(stage) ? 'Reason (optional)' : 'Note (optional)');
+    label.htmlFor = 'move-note';
+    const ta = node('textarea');
+    ta.id = 'move-note';
+    ta.rows = 3;
+    ta.maxLength = 2000;
+    wrap.append(label, ta);
+    const status = node('span', 'status bad');
+    status.setAttribute('role', 'alert');
+    const actions = node('div', 'form-actions');
+    const cancel = node('button', 'btn btn-quiet', 'Cancel');
+    cancel.type = 'button';
+    const go = node('button', 'btn', 'Move to ' + stageLabel(stage));
+    go.type = 'submit';
+    actions.append(go, cancel, status);
+    form.append(wrap, actions);
+    dlg.append(form);
+    document.body.append(dlg);
+    cancel.onclick = () => dlg.close();
+    dlg.addEventListener('close', () => dlg.remove());
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      go.disabled = true;
+      cancel.disabled = true;
+      status.textContent = '';
+      const { error } = await sb.rpc('move_hiring_stage', {
+        p_application_id: Number(r.application_id),
+        p_stage: stage,
+        p_note: ta.value.trim() || null,
+      });
+      if (error) {
+        go.disabled = false;
+        cancel.disabled = false;
+        status.textContent = 'Not moved: ' + error.message;
+        return;
+      }
+      rowsOf('candidates').filter(sameId(r.application_id)).concat([r]).forEach((x) => { x.stage = stage; x.stage_label = stageLabel(stage); });
+      dlg.close();
+      if (onMoved) onMoved(true);
+      refresh().then((ok) => { if (ok && onMoved) onMoved(true, true); });
+    });
+    dlg.showModal();
+    ta.focus();
+  }
+
+  // A small menu that moves one candidate. With labelled, it shows the current stage; otherwise it reads "Move to…".
+  function moveSelect(r, onMoved, labelled) {
+    const sel = node('select', 'hp-select move-select');
+    sel.setAttribute('aria-label', 'Move ' + (r.name || 'candidate') + ' to another stage');
+    if (!labelled) sel.append(new Option('Move to\u2026', ''));
+    STAGES.forEach(([v, l]) => { if (labelled || v !== r.stage) sel.append(new Option(l, v)); });
+    sel.value = labelled ? r.stage : '';
+    sel.onchange = () => {
+      const to = sel.value;
+      sel.value = labelled ? r.stage : '';
+      askMove(r, to, onMoved);
+    };
+    return sel;
+  }
+
+  // ---------- board page
+  function boardPage() {
+    const head = node('div');
+    head.append(node('h1', 'page-title', 'Board'));
+    head.append(node('p', 'page-lede', 'Every candidate by stage. Drag a card to another column to move someone, or use the Move menu on the card. Each move is logged with your name.'));
+
+    const controls = node('div', 'hp-controls');
+    const search = node('input', 'hp-search');
+    search.type = 'search';
+    search.placeholder = 'Search name or location';
+    search.setAttribute('aria-label', 'Search the board by name or location');
+    search.value = state.board.q;
+    const closedLabel = node('label', 'hp-check');
+    const closedBox = node('input');
+    closedBox.type = 'checkbox';
+    closedBox.checked = state.board.closed;
+    closedLabel.append(closedBox, ' Show rejected and withdrawn cards');
+    const status = node('span', 'status');
+    status.setAttribute('role', 'status');
+    controls.append(search, closedLabel, status);
+
+    const board = node('div', 'kb');
+    let dragging = null;
+
+    const card = (r, redraw) => {
+      const el = node('article', 'kb-card');
+      el.draggable = true;
+      el.append(nameButton(r, 'kb-name'));
+      const facts = [r.location, r.experience].filter(Boolean).join(' \u00b7 ');
+      if (facts) el.append(node('p', 'kb-facts', facts));
+      const when = dateOf(r.applied_at);
+      const src = [r.channel, when ? 'applied ' + when : ''].filter(Boolean).join(' \u00b7 ');
+      if (src) el.append(node('p', 'kb-facts', src));
+      const sl = scoreLine(r);
+      if (sl) { sl.className = 'kb-scores'; el.append(sl); }
+      el.append(moveSelect(r, redraw));
+      el.addEventListener('dragstart', (ev) => {
+        dragging = r;
+        el.classList.add('kb-dragging');
+        ev.dataTransfer.effectAllowed = 'move';
+        ev.dataTransfer.setData('text/plain', String(r.application_id));
+      });
+      el.addEventListener('dragend', () => {
+        el.classList.remove('kb-dragging');
+        board.querySelectorAll('.kb-over').forEach((c) => c.classList.remove('kb-over'));
+        setTimeout(() => { dragging = null; }, 0);
+      });
+      return el;
+    };
+
+    const draw = () => {
+      const all = rowsOf('candidates');
+      const q = state.board.q.trim().toLowerCase();
+      const match = (r) => !q || ((r.name || '') + ' ' + (r.location || '')).toLowerCase().includes(q);
+      const redraw = (moved, fresh) => {
+        if (moved && !fresh) { status.className = 'status good'; status.textContent = 'Moved.'; }
+        if (moved && !(fresh && document.querySelector('dialog[open]'))) draw();
+      };
+      board.replaceChildren(...STAGES.map(([stage, label]) => {
+        const closed = CLOSED.includes(stage);
+        const inStage = all.filter((r) => r.stage === stage);
+        const shown = inStage.filter(match).sort((a, b) => String(b.applied_at || '').localeCompare(String(a.applied_at || '')));
+        const folded = closed && !state.board.closed;
+        const col = node('section', 'kb-col' + (closed ? ' kb-closed' : '') + (folded || !inStage.length ? ' kb-thin' : ''));
+        col.dataset.stage = stage;
+        col.setAttribute('aria-label', label + ', ' + inStage.length + (inStage.length === 1 ? ' candidate' : ' candidates'));
+        const top = node('header', 'kb-head');
+        top.append(node('h2', 'kb-title', label), node('span', 'kb-count', q && !folded ? shown.length + ' of ' + inStage.length : String(inStage.length)));
+        const list = node('div', 'kb-list');
+        if (folded) list.append(node('p', 'kb-empty', 'Cards hidden. Drop one here to move it.'));
+        else if (!shown.length) list.append(node('p', 'kb-empty', inStage.length ? 'No match.' : 'No one here.'));
+        else list.append(...shown.map((r) => card(r, redraw)));
+        col.append(top, list);
+        col.addEventListener('dragover', (ev) => {
+          if (!dragging || dragging.stage === stage) return;
+          ev.preventDefault();
+          ev.dataTransfer.dropEffect = 'move';
+          col.classList.add('kb-over');
+        });
+        col.addEventListener('dragleave', (ev) => { if (!col.contains(ev.relatedTarget)) col.classList.remove('kb-over'); });
+        col.addEventListener('drop', (ev) => {
+          ev.preventDefault();
+          col.classList.remove('kb-over');
+          const r = dragging;
+          dragging = null;
+          if (r) askMove(r, stage, redraw);
+        });
+        return col;
+      }));
+    };
+    search.oninput = () => { state.board.q = search.value; draw(); };
+    closedBox.onchange = () => { state.board.closed = closedBox.checked; draw(); };
+    draw();
+
+    // Other people move cards too: when this tab is looked at again, read the board again.
+    state.onVisible = () => { refresh().then((ok) => { if (ok && !document.querySelector('dialog[open]')) draw(); }); };
+
+    frame('board', head, controls, board);
   }
 
   // ---------- candidates page
@@ -789,9 +980,26 @@
 
     const head = node('section', 'hp-card');
     const top = node('div', 'hp-person-head');
-    top.append(node('h1', 'page-title', r.name || '—'), badge(r));
+    let stageBadge = badge(r);
+    top.append(node('h1', 'page-title', r.name || '—'), stageBadge);
     head.append(top);
     head.append(node('p', 'page-lede', [r.role, r.location, r.channel, r.experience].filter(Boolean).join(' · ')));
+    const stageRow = node('div', 'stage-row');
+    const stageStatus = node('span', 'status good');
+    stageStatus.setAttribute('role', 'status');
+    const drawStage = (moved, fresh) => {
+      const fresher = badge(r);
+      stageBadge.replaceWith(fresher);
+      stageBadge = fresher;
+      const sel = moveSelect(r, drawStage, true);
+      sel.id = 'stage-select';
+      const lab = node('label', null, 'Stage');
+      lab.htmlFor = 'stage-select';
+      stageRow.replaceChildren(lab, sel, stageStatus);
+      if (moved && !fresh) stageStatus.textContent = 'Moved to ' + stageLabel(r.stage) + '.';
+    };
+    drawStage(false);
+    head.append(stageRow);
     const l = links(r);
     if (l.childElementCount) { const p = node('div', 'hp-person-line'); p.append(l); head.append(p); }
     if (r.interview) head.append(node('p', 'hp-muted', r.interview));
@@ -854,12 +1062,17 @@
   function route() {
     if (!state.data) return;
     const hash = location.hash || '#/';
+    state.onVisible = null;
     const m = hash.match(/^#\/c\/([^/?#]+)/);
     if (m) return candidatePage(decodeURIComponent(m[1]));
     if (/^#\/compare/.test(hash)) return comparePage();
+    if (/^#\/board/.test(hash)) return boardPage();
     return listPage();
   }
   window.addEventListener('hashchange', route);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state.onVisible && Date.now() - state.loadedAt > STALE_MS) state.onVisible();
+  });
 
   async function start() {
     const params = new URLSearchParams(location.search);
@@ -875,7 +1088,7 @@
     try {
       const back = sessionStorage.getItem('hp-return');
       sessionStorage.removeItem('hp-return');
-      if (back && /^#\/(c\/|compare)/.test(back) && !/^#\/(c\/|compare)/.test(location.hash)) history.replaceState(null, '', back);
+      if (back && /^#\/(c\/|compare|board)/.test(back) && !/^#\/(c\/|compare|board)/.test(location.hash)) history.replaceState(null, '', back);
     } catch (e) { /* private mode */ }
     load();
   }
